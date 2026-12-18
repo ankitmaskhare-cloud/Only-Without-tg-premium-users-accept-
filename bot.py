@@ -33,6 +33,8 @@ DEFAULT_DATA = {
     "channels": {},   # {chat_id: {title, can_invite, can_ban}}  (bot khud detect karta hai)
     "accept": False,  # Accept System ON/OFF (sabko accept, premium ban)
     "watch": False,   # Premium Watch ON/OFF (sirf premium pe action)
+    "premium_msg": "",          # ban hone par premium user ko jane wala message (HTML)
+    "premium_msg_preview": "",  # panel me dikhane ke liye chhota plain text
     "pending": {},    # {chat_id: {user_id: is_premium}}
 }
 
@@ -63,6 +65,7 @@ def save_data():
 
 data = load_data()
 processing = set()
+states = {}
 BOT_ID = None
 
 
@@ -194,18 +197,35 @@ def pending_totals():
     return total, prem
 
 
+def send_premium_msg(uid: int):
+    # Premium user ko ban karne ke baad set kiya hua message bhejo.
+    # Telegram sirf join request ke ~5 min tak (ya jisne bot start kiya ho) DM allow karta hai,
+    # isliye purani pending requests pe ye fail ho sakta hai.
+    msg = data.get("premium_msg")
+    if not msg:
+        return
+    try:
+        bot.send_message(uid, msg, parse_mode="HTML")
+    except Exception as e:
+        logger.warning("premium msg send fail user=%s: %s", uid, e)
+
+
 def handle_user(chat_id: int, uid: int, prem: bool) -> bool:
     ok = tg_call(bot.approve_chat_join_request, chat_id, uid)
     if ok is None:
         return False
     if prem:
         time.sleep(0.5)
+        banned = False
         for _ in range(3):
             if tg_call(bot.ban_chat_member, chat_id, uid) is not None:
+                banned = True
                 break
             time.sleep(1)
         if UNBAN_AFTER_REMOVE:
             tg_call(bot.unban_chat_member, chat_id, uid, only_if_banned=True)
+        if banned:
+            send_premium_msg(uid)
     return True
 
 
@@ -294,12 +314,18 @@ def show_panel(chat_id: int, msg_id: int = None):
             "   sabko accept, premium ko ban list me\n\n"
             f"⭐ Premium Watch: {'🟢 <b>ON</b>' if wat else '🔴 <b>OFF</b>'}\n"
             "   sirf premium ko accept + ban, normal pe koi action nahi\n\n"
-            f"⏳ Pending: <b>{total}</b>  (⭐ {prem} | 👤 {total - prem})")
+            f"⏳ Pending: <b>{total}</b>  (⭐ {prem} | 👤 {total - prem})\n\n")
+    if data.get("premium_msg"):
+        txt += f"💬 Premium Message: ✅ set\n<i>{html.escape(data.get('premium_msg_preview', ''))}</i>"
+    else:
+        txt += "💬 Premium Message: ❌ set nahi hai"
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(types.InlineKeyboardButton(
         "🔴 Accept OFF karo" if acc else "🟢 Accept ON karo", callback_data="acc_toggle"))
     kb.add(types.InlineKeyboardButton(
         "🔴 Premium Watch OFF karo" if wat else "🟢 Premium Watch ON karo", callback_data="acc_watch"))
+    kb.add(types.InlineKeyboardButton("📝 ADD PREMIUM USERS MESSAGE", callback_data="pm_add"))
+    kb.add(types.InlineKeyboardButton("🗑 REMOVE PREMIUM MESSAGE", callback_data="pm_remove"))
     kb.add(types.InlineKeyboardButton("🔄 Refresh", callback_data="acc_refresh"))
     if msg_id:
         try:
@@ -331,6 +357,35 @@ def on_callback(c: types.CallbackQuery):
     chat_id = c.message.chat.id
     msg_id = c.message.message_id
 
+    if c.data == "cancel":
+        states.pop(uid, None)
+        show_panel(chat_id, msg_id)
+        return
+
+    if c.data == "pm_add":
+        states[uid] = {"mode": "set_pmsg"}
+        cur = ""
+        if data.get("premium_msg"):
+            cur = "\n\n(Purana message replace ho jayega)"
+        txt = ("📝 <b>Premium Users Message</b>\n\n"
+               "Wo text bhejo jo premium user ko ban hone par jana chahiye." + cur)
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel"))
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if c.data == "pm_remove":
+        if data.get("premium_msg"):
+            with LOCK:
+                data["premium_msg"] = ""
+                data["premium_msg_preview"] = ""
+                save_data()
+        show_panel(chat_id, msg_id)
+        return
+
     if c.data == "acc_refresh":
         refresh_channels()
         show_panel(chat_id, msg_id)
@@ -342,6 +397,24 @@ def on_callback(c: types.CallbackQuery):
         if data[flag]:
             threading.Thread(target=process_pending, args=(chat_id,), daemon=True).start()
         show_panel(chat_id, msg_id)
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda m: is_admin(m.from_user.id) and states.get(m.from_user.id, {}).get("mode") == "set_pmsg",
+)
+def admin_set_premium_msg(m: types.Message):
+    text = (m.html_text or "").strip()
+    if not text:
+        bot.reply_to(m, "❌ Text bhejo.")
+        return
+    with LOCK:
+        data["premium_msg"] = text
+        data["premium_msg_preview"] = (m.text or "")[:60]
+        save_data()
+    states.pop(m.from_user.id, None)
+    bot.reply_to(m, "✅ Premium message set ho gaya.")
+    show_panel(m.chat.id)
 
 
 # ═════════════════════════════════════════════
