@@ -18,6 +18,11 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "9159175367:AAFy-buwm_eysOxqLy_Lkfd4OUWS
 ADMIN_IDS = [8498419947, 6862525056]
 DATA_FILE = os.path.join(os.getcwd(), "accept_data.json")
 
+# Premium user remove hone ke baad:
+#   False = banned rehta hai, channel ki "Removed users" list me dikhta hai (dobara join nahi kar sakta)
+#   True  = turant unban, list me nahi dikhta, dobara request bhej sakta hai
+UNBAN_AFTER_REMOVE = False
+
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -193,8 +198,12 @@ def handle_user(chat_id: int, uid: int, prem: bool) -> bool:
         return False
     if prem:
         time.sleep(0.5)
-        tg_call(bot.ban_chat_member, chat_id, uid)
-        tg_call(bot.unban_chat_member, chat_id, uid, only_if_banned=True)
+        for _ in range(3):
+            if tg_call(bot.ban_chat_member, chat_id, uid) is not None:
+                break
+            time.sleep(1)
+        if UNBAN_AFTER_REMOVE:
+            tg_call(bot.unban_chat_member, chat_id, uid, only_if_banned=True)
     return True
 
 
