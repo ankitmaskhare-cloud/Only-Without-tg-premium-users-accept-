@@ -14,7 +14,7 @@ from telebot.apihelper import ApiTelegramException
 # ═════════════════════════════════════════════
 # Test token. Testing ke baad BotFather me /revoke karke
 # Render env me BOT_TOKEN use karna.
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9159175367:AAFy-buwm_eysOxqLy_Lkfd4OUWS_5YV2lc")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9118045932:AAHim3gDRyFMID4-N4rMDEjw3UsQAxvWz24")
 ADMIN_IDS = [8498419947, 6862525056]
 DATA_FILE = os.path.join(os.getcwd(), "accept_data.json")
 
