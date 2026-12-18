@@ -25,8 +25,8 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 LOCK = threading.RLock()
 
 DEFAULT_DATA = {
-    "channels": {},   # {chat_id: {title, can_invite, can_ban}}
-    "accept": {},     # {chat_id: True/False}
+    "channels": {},   # {chat_id: {title, can_invite, can_ban}}  (bot khud detect karta hai)
+    "accept": False,  # accept system ON/OFF
     "pending": {},    # {chat_id: {user_id: is_premium}}
 }
 
@@ -37,11 +37,13 @@ def load_data() -> dict:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
             for k, v in DEFAULT_DATA.items():
-                d.setdefault(k, type(v)())
+                d.setdefault(k, v.copy() if isinstance(v, dict) else v)
+            if not isinstance(d["accept"], bool):   # purana format ho to reset
+                d["accept"] = False
             return d
         except Exception as e:
             logger.error("load_data: %s", e)
-    return {k: type(v)() for k, v in DEFAULT_DATA.items()}
+    return {k: (v.copy() if isinstance(v, dict) else v) for k, v in DEFAULT_DATA.items()}
 
 
 def save_data():
@@ -53,7 +55,6 @@ def save_data():
 
 
 data = load_data()
-states: dict = {}
 processing = set()
 BOT_ID = None
 
@@ -91,7 +92,7 @@ def tg_call(fn, *a, **kw):
 
 
 # ═════════════════════════════════════════════
-# CHANNEL REGISTRY (bot khud track karta hai kahan admin hai)
+# AUTO DETECT: bot kis channel me admin hai
 # ═════════════════════════════════════════════
 def set_channel(cid: int, title, can_invite, can_ban):
     key = str(cid)
@@ -100,26 +101,24 @@ def set_channel(cid: int, title, can_invite, can_ban):
         if title:
             ch["title"] = title
         ch.setdefault("title", key)
-        ch["can_invite"] = can_invite
-        ch["can_ban"] = can_ban
-        data["accept"].setdefault(key, False)
+        if can_invite is not None:
+            ch["can_invite"] = can_invite
+        if can_ban is not None:
+            ch["can_ban"] = can_ban
         save_data()
 
 
 def touch_channel(chat):
+    # Join request aayi = bot us channel me admin hai
     key = str(chat.id)
     if key not in data["channels"]:
         set_channel(chat.id, chat.title, None, None)
-    elif chat.title and data["channels"][key].get("title") != chat.title:
-        data["channels"][key]["title"] = chat.title
-        save_data()
 
 
 def remove_channel(cid):
     key = str(cid)
     with LOCK:
         data["channels"].pop(key, None)
-        data["accept"].pop(key, None)
         data["pending"].pop(key, None)
         save_data()
 
@@ -143,20 +142,6 @@ def refresh_channels():
             remove_channel(key)
 
 
-def add_channel_by_id(cid: int):
-    try:
-        chat = bot.get_chat(cid)
-        cm = bot.get_chat_member(cid, get_bot_id())
-    except Exception as e:
-        return None, f"Channel nahi mila ya bot wahan nahi hai ({e})"
-    if cm.status != "administrator":
-        return None, "Bot is channel me admin nahi hai"
-    set_channel(chat.id, chat.title,
-                bool(getattr(cm, "can_invite_users", False)),
-                bool(getattr(cm, "can_restrict_members", False)))
-    return chat, None
-
-
 @bot.my_chat_member_handler()
 def on_my_chat_member(upd):
     chat = upd.chat
@@ -168,12 +153,14 @@ def on_my_chat_member(upd):
         ci = bool(getattr(new, "can_invite_users", False))
         cb_ = bool(getattr(new, "can_restrict_members", False))
         set_channel(chat.id, chat.title, ci, cb_)
-        note = f"✅ Bot admin bana: <b>{name}</b>"
+        note = f"✅ Channel detect ho gaya: <b>{name}</b>"
         if not (ci and cb_):
             note += "\n⚠️ Invite Users aur Ban Users permission dono do, warna accept/remove fail hoga."
+        else:
+            note += "\nAb /start se Accept ON/OFF kar sakte ho."
     elif new.status in ("left", "kicked", "member", "restricted"):
         remove_channel(chat.id)
-        note = f"❌ Bot admin nahi raha: <b>{name}</b>"
+        note = f"❌ Bot ab admin nahi hai: <b>{name}</b>"
     else:
         return
     for aid in ADMIN_IDS:
@@ -192,9 +179,12 @@ def add_pending(chat_id, uid, prem):
         save_data()
 
 
-def pending_counts(key: str):
-    p = data["pending"].get(key, {})
-    return len(p), sum(1 for v in p.values() if v)
+def pending_totals():
+    total = prem = 0
+    for users in data["pending"].values():
+        total += len(users)
+        prem += sum(1 for v in users.values() if v)
+    return total, prem
 
 
 def handle_user(chat_id: int, uid: int, prem: bool) -> bool:
@@ -208,40 +198,39 @@ def handle_user(chat_id: int, uid: int, prem: bool) -> bool:
     return True
 
 
-def process_pending(chat_id: int, notify_to=None):
-    key = str(chat_id)
+def process_pending(notify_to=None):
     with LOCK:
-        if key in processing:
+        if "run" in processing:
             return
-        processing.add(key)
-        batch = dict(data["pending"].get(key, {}))
+        processing.add("run")
+        batch = {k: dict(v) for k, v in data["pending"].items() if v}
     done = removed = failed = 0
     try:
-        for suid, prem in batch.items():
-            if not data["accept"].get(key):
-                break
-            if handle_user(chat_id, int(suid), prem):
-                done += 1
-                removed += int(prem)
-            else:
-                failed += 1
-            with LOCK:
-                data["pending"].get(key, {}).pop(suid, None)
-            time.sleep(0.1)
+        for key, users in batch.items():
+            for suid, prem in users.items():
+                if not data["accept"]:
+                    break
+                if handle_user(int(key), int(suid), prem):
+                    done += 1
+                    removed += int(prem)
+                else:
+                    failed += 1
+                with LOCK:
+                    data["pending"].get(key, {}).pop(suid, None)
+                time.sleep(0.1)
     finally:
         with LOCK:
-            processing.discard(key)
+            processing.discard("run")
             save_data()
     if notify_to and batch:
-        title = html.escape(data["channels"].get(key, {}).get("title", key))
         try:
             bot.send_message(
                 notify_to,
-                f"✅ <b>{title}</b>\n\n"
+                f"✅ <b>Pending process ho gaye</b>\n\n"
                 f"Accepted: <b>{done}</b>\n"
                 f"⭐ Premium removed: <b>{removed}</b>\n"
                 f"Failed/expired: <b>{failed}</b>\n"
-                f"Baaki pending: <b>{pending_counts(key)[0]}</b>",
+                f"Baaki pending: <b>{pending_totals()[0]}</b>",
                 parse_mode="HTML",
             )
         except Exception:
@@ -255,7 +244,7 @@ def on_join_request(req: types.ChatJoinRequest):
     prem = bool(getattr(req.from_user, "is_premium", False))
     logger.info("join request user=%s premium=%s chat=%s", uid, prem, cid)
     touch_channel(req.chat)
-    if data["accept"].get(str(cid)):
+    if data["accept"]:
         handle_user(cid, uid, prem)
     else:
         add_pending(cid, uid, prem)
@@ -264,39 +253,28 @@ def on_join_request(req: types.ChatJoinRequest):
 # ═════════════════════════════════════════════
 # PANEL
 # ═════════════════════════════════════════════
-def cancel_kb():
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel"))
-    return kb
-
-
 def show_panel(chat_id: int, msg_id: int = None):
-    chans = data["channels"]
+    on = data["accept"]
+    total, prem = pending_totals()
     txt = ("╔════════════════════════╗\n"
            "║  ✅ <b>ACCEPT SYSTEM</b>  ║\n"
            "╚════════════════════════╝\n\n")
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    warn = False
-    if not chans:
-        txt += ("<i>Abhi koi channel nahi mila.</i>\n\n"
-                "Bot ko channel me admin banao ya ➕ se channel ID do.")
+    if not data["channels"]:
+        txt += ("📢 Channel: <i>abhi detect nahi hua</i>\n\n"
+                "Bot ko channel me admin banao, apne aap detect ho jayega.\n\n")
     else:
-        txt += "⭐ Premium → accept + remove\n👤 Normal → sirf accept\n\n"
-        for key, ch in chans.items():
-            on = data["accept"].get(key, False)
-            total, prem = pending_counts(key)
-            title = ch.get("title", key)
+        for ch in data["channels"].values():
             bad = ch.get("can_invite") is False or ch.get("can_ban") is False
-            warn = warn or bad
-            txt += (f"{'🟢' if on else '🔴'} <b>{html.escape(title)}</b>{' ⚠️' if bad else ''}\n"
-                    f"   ⏳ Pending: {total} (⭐ {prem})\n")
-            kb.add(types.InlineKeyboardButton(
-                f"{'🔴 OFF karo' if on else '🟢 ON karo'} • {title[:22]}",
-                callback_data=f"acc_t_{key}"))
-        if warn:
-            txt += "\n⚠️ = Invite Users ya Ban Users permission missing"
-    kb.row(types.InlineKeyboardButton("➕ Add Channel", callback_data="acc_add"),
-           types.InlineKeyboardButton("🔄 Refresh", callback_data="acc_refresh"))
+            txt += f"📢 Channel: <b>{html.escape(ch.get('title', ''))}</b>{' ⚠️' if bad else ''}\n"
+            if bad:
+                txt += "⚠️ Invite Users / Ban Users permission missing\n"
+        txt += "\n"
+    txt += (f"Status: {'🟢 <b>ON</b>' if on else '🔴 <b>OFF</b>'}\n"
+            f"⏳ Pending: <b>{total}</b>  (⭐ {prem} | 👤 {total - prem})\n\n"
+            "⭐ Premium → accept + remove\n👤 Normal → sirf accept")
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("🔴 OFF karo" if on else "🟢 ON karo", callback_data="acc_toggle"))
+    kb.add(types.InlineKeyboardButton("🔄 Refresh", callback_data="acc_refresh"))
     if msg_id:
         try:
             bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
@@ -312,15 +290,9 @@ def show_panel(chat_id: int, msg_id: int = None):
 @bot.message_handler(commands=["start"])
 def cmd_start(m: types.Message):
     if is_admin(m.from_user.id):
-        states.pop(m.from_user.id, None)
         show_panel(m.chat.id)
     else:
         bot.reply_to(m, "👋 Hello! Ye bot channel join requests handle karta hai.")
-
-
-@bot.message_handler(commands=["id"])
-def cmd_id(m: types.Message):
-    bot.reply_to(m, f"Your ID: {m.from_user.id}")
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -329,57 +301,20 @@ def on_callback(c: types.CallbackQuery):
     if not is_admin(uid):
         bot.answer_callback_query(c.id, "❌ sirf admin", show_alert=True)
         return
-    cb = c.data
+    bot.answer_callback_query(c.id)
     chat_id = c.message.chat.id
     msg_id = c.message.message_id
-    bot.answer_callback_query(c.id)
 
-    if cb == "cancel":
-        states.pop(uid, None)
-        show_panel(chat_id, msg_id)
-        return
-
-    if cb == "acc_refresh":
+    if c.data == "acc_refresh":
         refresh_channels()
         show_panel(chat_id, msg_id)
-        return
-
-    if cb == "acc_add":
-        states[uid] = {"mode": "acc_add"}
-        txt = ("➕ <b>Channel Add</b>\n\nChannel ki ID bhejein "
-               "(jaise <code>-1001234567890</code>).\nBot us channel me admin hona chahiye.")
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
-        return
-
-    if cb.startswith("acc_t_"):
-        key = cb[len("acc_t_"):]
-        if key in data["channels"]:
-            new_state = not data["accept"].get(key, False)
-            with LOCK:
-                data["accept"][key] = new_state
-                save_data()
-            if new_state:
-                threading.Thread(target=process_pending, args=(int(key), chat_id), daemon=True).start()
+    elif c.data == "acc_toggle":
+        with LOCK:
+            data["accept"] = not data["accept"]
+            save_data()
+        if data["accept"]:
+            threading.Thread(target=process_pending, args=(chat_id,), daemon=True).start()
         show_panel(chat_id, msg_id)
-        return
-
-
-@bot.message_handler(func=lambda m: is_admin(m.from_user.id) and states.get(m.from_user.id, {}).get("mode") == "acc_add")
-def admin_add_channel(m: types.Message):
-    try:
-        cid = int((m.text or "").strip())
-    except ValueError:
-        bot.reply_to(m, "❌ Channel ID number honi chahiye (jaise -1001234567890)")
-        return
-    _, err = add_channel_by_id(cid)
-    if err:
-        bot.reply_to(m, f"❌ {err}")
-        return
-    states.pop(m.from_user.id, None)
-    show_panel(m.chat.id)
 
 
 # ═════════════════════════════════════════════
