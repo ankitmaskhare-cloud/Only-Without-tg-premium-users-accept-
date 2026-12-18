@@ -9,7 +9,6 @@ from telebot.apihelper import ApiTelegramException
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9159175367:AAFy-buwm_eysOxqLy_Lkfd4OUWS_5YV2lc")
 
 # Admin IDs: Render env me ADMIN_IDS="123,456" ya yahan likho.
-# Apni ID jaanne ke liye bot ko /id bhejo.
 ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "8498419947").split(",") if x.strip()]
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
@@ -99,8 +98,21 @@ def process_pending(notify_to=None):
              f"✅ Done\nAccepted: {done}\nPremium removed: {removed}\nBaaki pending: {left}")
 
 
-@bot.message_handler(commands=["start", "id"])
+@bot.message_handler(commands=["start"])
 def start(m):
+    if is_admin(m.from_user.id):
+        bot.reply_to(m,
+            "👋 Admin panel\n\n"
+            "/accept_on - Accept system ON\n"
+            "/accept_off - Accept system OFF\n"
+            "/pending - Pending status\n"
+            "/id - Apni ID dekho")
+    else:
+        bot.reply_to(m, "👋 Hello! Ye bot channel join requests handle karta hai.")
+
+
+@bot.message_handler(commands=["id"])
+def my_id(m):
     bot.reply_to(m, f"Your ID: {m.from_user.id}")
 
 
