@@ -14,7 +14,7 @@ from telebot.apihelper import ApiTelegramException
 # ═════════════════════════════════════════════
 # Test token. Testing ke baad BotFather me /revoke karke
 # Render env me BOT_TOKEN use karna.
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9118045932:AAHim3gDRyFMID4-N4rMDEjw3UsQAxvWz24")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9159175367:AAFy-buwm_eysOxqLy_Lkfd4OUWS_5YV2lc")
 ADMIN_IDS = [8498419947, 6862525056]
 DATA_FILE = os.path.join(os.getcwd(), "accept_data.json")
 
@@ -31,7 +31,8 @@ LOCK = threading.RLock()
 
 DEFAULT_DATA = {
     "channels": {},   # {chat_id: {title, can_invite, can_ban}}  (bot khud detect karta hai)
-    "accept": False,  # accept system ON/OFF
+    "accept": False,  # Accept System ON/OFF (sabko accept, premium ban)
+    "watch": False,   # Premium Watch ON/OFF (sirf premium pe action)
     "pending": {},    # {chat_id: {user_id: is_premium}}
 }
 
@@ -43,8 +44,9 @@ def load_data() -> dict:
                 d = json.load(f)
             for k, v in DEFAULT_DATA.items():
                 d.setdefault(k, v.copy() if isinstance(v, dict) else v)
-            if not isinstance(d["accept"], bool):   # purana format ho to reset
-                d["accept"] = False
+            for flag in ("accept", "watch"):
+                if not isinstance(d[flag], bool):   # purana format ho to reset
+                    d[flag] = False
             return d
         except Exception as e:
             logger.error("load_data: %s", e)
@@ -207,18 +209,30 @@ def handle_user(chat_id: int, uid: int, prem: bool) -> bool:
     return True
 
 
+def eligible(prem: bool) -> bool:
+    # Accept ON = sab. Premium Watch ON = sirf premium. Dono OFF = koi nahi.
+    return bool(data["accept"] or (data["watch"] and prem))
+
+
 def process_pending(notify_to=None):
     with LOCK:
         if "run" in processing:
             return
         processing.add("run")
-        batch = {k: dict(v) for k, v in data["pending"].items() if v}
     done = removed = failed = 0
+    seen = False
     try:
-        for key, users in batch.items():
-            for suid, prem in users.items():
-                if not data["accept"]:
+        while True:
+            with LOCK:
+                batch = [(k, u, p) for k, users in data["pending"].items()
+                         for u, p in users.items() if eligible(p)]
+                if not batch:
+                    processing.discard("run")
                     break
+            seen = True
+            for key, suid, prem in batch:
+                if not eligible(prem):
+                    continue
                 if handle_user(int(key), int(suid), prem):
                     done += 1
                     removed += int(prem)
@@ -231,13 +245,13 @@ def process_pending(notify_to=None):
         with LOCK:
             processing.discard("run")
             save_data()
-    if notify_to and batch:
+    if notify_to and seen:
         try:
             bot.send_message(
                 notify_to,
                 f"✅ <b>Pending process ho gaye</b>\n\n"
                 f"Accepted: <b>{done}</b>\n"
-                f"⭐ Premium removed: <b>{removed}</b>\n"
+                f"⭐ Premium banned: <b>{removed}</b>\n"
                 f"Failed/expired: <b>{failed}</b>\n"
                 f"Baaki pending: <b>{pending_totals()[0]}</b>",
                 parse_mode="HTML",
@@ -253,21 +267,19 @@ def on_join_request(req: types.ChatJoinRequest):
     prem = bool(getattr(req.from_user, "is_premium", False))
     logger.info("join request user=%s premium=%s chat=%s", uid, prem, cid)
     touch_channel(req.chat)
-    if data["accept"]:
+    if eligible(prem):
         handle_user(cid, uid, prem)
     else:
-        add_pending(cid, uid, prem)
+        add_pending(cid, uid, prem)   # normal user: Premium Watch me koi action nahi
 
 
 # ═════════════════════════════════════════════
 # PANEL
 # ═════════════════════════════════════════════
 def show_panel(chat_id: int, msg_id: int = None):
-    on = data["accept"]
+    acc, wat = data["accept"], data["watch"]
     total, prem = pending_totals()
-    txt = ("╔════════════════════════╗\n"
-           "║  ✅ <b>ACCEPT SYSTEM</b>  ║\n"
-           "╚════════════════════════╝\n\n")
+    txt = "✅ <b>ACCEPT SYSTEM</b>\n━━━━━━━━━━━━━━━━━━\n\n"
     if not data["channels"]:
         txt += ("📢 Channel: <i>abhi detect nahi hua</i>\n\n"
                 "Bot ko channel me admin banao, apne aap detect ho jayega.\n\n")
@@ -278,11 +290,16 @@ def show_panel(chat_id: int, msg_id: int = None):
             if bad:
                 txt += "⚠️ Invite Users / Ban Users permission missing\n"
         txt += "\n"
-    txt += (f"Status: {'🟢 <b>ON</b>' if on else '🔴 <b>OFF</b>'}\n"
-            f"⏳ Pending: <b>{total}</b>  (⭐ {prem} | 👤 {total - prem})\n\n"
-            "⭐ Premium → accept + remove\n👤 Normal → sirf accept")
+    txt += (f"✅ Accept System: {'🟢 <b>ON</b>' if acc else '🔴 <b>OFF</b>'}\n"
+            "   sabko accept, premium ko ban list me\n\n"
+            f"⭐ Premium Watch: {'🟢 <b>ON</b>' if wat else '🔴 <b>OFF</b>'}\n"
+            "   sirf premium ko accept + ban, normal pe koi action nahi\n\n"
+            f"⏳ Pending: <b>{total}</b>  (⭐ {prem} | 👤 {total - prem})")
     kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(types.InlineKeyboardButton("🔴 OFF karo" if on else "🟢 ON karo", callback_data="acc_toggle"))
+    kb.add(types.InlineKeyboardButton(
+        "🔴 Accept OFF karo" if acc else "🟢 Accept ON karo", callback_data="acc_toggle"))
+    kb.add(types.InlineKeyboardButton(
+        "🔴 Premium Watch OFF karo" if wat else "🟢 Premium Watch ON karo", callback_data="acc_watch"))
     kb.add(types.InlineKeyboardButton("🔄 Refresh", callback_data="acc_refresh"))
     if msg_id:
         try:
@@ -317,11 +334,12 @@ def on_callback(c: types.CallbackQuery):
     if c.data == "acc_refresh":
         refresh_channels()
         show_panel(chat_id, msg_id)
-    elif c.data == "acc_toggle":
+    elif c.data in ("acc_toggle", "acc_watch"):
+        flag = "accept" if c.data == "acc_toggle" else "watch"
         with LOCK:
-            data["accept"] = not data["accept"]
+            data[flag] = not data[flag]
             save_data()
-        if data["accept"]:
+        if data[flag]:
             threading.Thread(target=process_pending, args=(chat_id,), daemon=True).start()
         show_panel(chat_id, msg_id)
 
